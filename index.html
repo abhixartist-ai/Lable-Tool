@@ -571,9 +571,7 @@ async function extractAmazonSummaryData(pdf){
 
 /* =========================================================
    FLIPKART DATA EXTRACTION (1 PAGE = 1 ORDER)
-   - Order ID & Order Date: already accurate
-   - SKU: under Product heading -> just before "| IMEI/SrNo: [[]]" and after a "|" line
-   - Qty & Item Total: right side under Qty and Total headings for each item
+   - Qty is always 1 by default
    ========================================================= */
 async function extractFlipkartSummaryData(pdf){
     summary = [];
@@ -595,42 +593,24 @@ async function extractFlipkartSummaryData(pdf){
         let dateMatch = text.match(/Order\s*Date\s*[:\-]?\s*([\d]{1,2}[\/\-.][\d]{1,2}[\/\-.][\d]{2,4})/i);
         let orderDate = dateMatch ? dateMatch[1].trim() : "";
 
-        // Isolate Product table section (from "Product" heading until "TOTAL QTY" / "TOTAL PRICE" / "Seller Registered Address")
         let productSectionMatch = text.match(/\bProduct\b[\s\S]*?(?=\bTOTAL\s*QTY\b|\bTOTAL\s*PRICE\b|\bSeller\s*Registered\s*Address\b|$)/i);
         let productSection = productSectionMatch ? productSectionMatch[0] : text;
 
-        // Match each item ending with "| IMEI/SrNo: [[]]":
-        // Captures:
-        //  [1] SKU just before "| IMEI/SrNo: [[]]" (after a "|" separator)
-        //  [2] Trailing numeric columns on that row (Qty ... Gross ... Discount ... Taxable ... IGST ... CESS ... Total)
         let itemMatches = [...productSection.matchAll(/\|\s*([^|\n]+?)\s*\|\s*(?:\|\s*)*IMEI\/SrNo:\s*\[\[\]\]([\s\S]*?)(?=\|\s*[^|\n]+?\s*\|\s*(?:\|\s*)*IMEI\/SrNo:\s*\[\[\]\]|\bHandling\s*Fee\b|\bTOTAL\s*QTY\b|\bTOTAL\s*PRICE\b|$)/gi)];
 
         let totalPriceMatch = text.match(/TOTAL\s*PRICE\s*[:\-]?\s*([\d,]+\.\d{2})/i);
         let fallbackTotal = totalPriceMatch ? totalPriceMatch[1].replace(/,/g, "") : 0;
+
+        // Always 1 by default
+        const qty = 1;
 
         if(itemMatches.length > 0){
             itemMatches.forEach((m, idx) => {
                 let sku = m[1].replace(/\s+/g, " ").trim();
                 let tailText = m[2] || "";
 
-                // Extract numbers after IMEI/SrNo: [[]] -> typically: Qty, Gross Amount, Discount, Taxable Value, IGST, CESS, Total
                 let nums = [...tailText.matchAll(/-?[\d,]+\.\d{2}|\b\d+\b/g)].map(x => x[0].replace(/,/g, ""));
-
-                let qty = 1;
-                let itemTotal = fallbackTotal;
-
-                if(nums.length >= 2){
-                    let parsedQty = parseInt(nums[0], 10);
-                    if(!isNaN(parsedQty) && parsedQty > 0){
-                        qty = parsedQty;
-                    }
-                    itemTotal = nums[nums.length - 1];
-                } else if(nums.length === 1){
-                    let parsedQty = parseInt(nums[0], 10);
-                    if(!isNaN(parsedQty) && parsedQty > 0){
-                        qty = parsedQty;
-                    }
-                }
+                let itemTotal = nums.length > 0 ? nums[nums.length - 1] : fallbackTotal;
 
                 let rep = flipkartSkuMap[sku] || [sku];
                 let pcs = calcPcsFromReplacement(rep, qty);
@@ -648,12 +628,8 @@ async function extractFlipkartSummaryData(pdf){
                 });
             });
         } else {
-            // Fallback if IMEI/SrNo marker is not present
             let fallbackSkuMatch = productSection.match(/\|\s*([^|\n]+?)\s*\|/);
             let sku = fallbackSkuMatch ? fallbackSkuMatch[1].replace(/\s+/g, " ").trim() : `FLIPKART_SKU_P${p}`;
-            let qtyMatch = text.match(/\bTOTAL\s*QTY\s*[:\-]?\s*(\d+)/i);
-            let qty = qtyMatch ? parseInt(qtyMatch[1], 10) : 1;
-            if(!qty || qty <= 0) qty = 1;
 
             let rep = flipkartSkuMap[sku] || [sku];
             let pcs = calcPcsFromReplacement(rep, qty);
@@ -677,11 +653,8 @@ async function extractFlipkartSummaryData(pdf){
 
 /* =========================================================
    MEESHO DATA EXTRACTION (1 PAGE = 1 ORDER)
-   - Order Date: right below "Order Date" heading
-   - SKU: right below "SKU" heading
-   - Qty: to the right, below "Qty" heading
-   - Order No.: to the right, below "Order No." heading -> 19 chars: 18 before "_" and 1 after "_"
-   - Item Total: under "Total" heading -> rightmost/end number
+   Headings order: SKU -> Size -> Qty -> Color -> Order No.
+   Values under those headings: SKU, Qty, Order No. (18 digits + _ + 1 digit)
    ========================================================= */
 async function extractMeeshoSummaryData(pdf){
     summary = [];
@@ -697,27 +670,32 @@ async function extractMeeshoSummaryData(pdf){
             .replace(/\s+/g," ")
             .trim();
 
-        // Order Date right after "Order Date" heading
+        // Order Date right below "Order Date" heading
         let dateMatch = text.match(/\bOrder\s*Date\b[\s:|]*([\d]{2}[\/\-.][\d]{2}[\/\-.][\d]{2,4})/i);
         let orderDate = dateMatch ? dateMatch[1].trim() : "";
 
-        // SKU right after "SKU" heading
-        let skuMatch = text.match(/\bSKU\b[\s:|]*([A-Za-z0-9_\-]+(?:\s+[A-Za-z0-9_\-]+)?)\s+(?:SF[A-Z0-9]+|\bSize\b|\bQty\b|\bColor\b|\bOrder\s*No)/i);
-        if(!skuMatch){
-            skuMatch = text.match(/\bSKU\b[\s:|]*([A-Za-z0-9_\-]+)/i);
-        }
+        // Match block around headings: SKU -> Size -> Qty -> Color -> Order No.
+        let headerBlockMatch = text.match(/\bSKU\b\s+\bSize\b\s+\bQty\b\s+\bColor\b\s+\bOrder\s*No\.?\b([\s\S]*?)(?=\bTAX\s*INVOICE\b|$)/i);
+        let blockAfterHeadings = headerBlockMatch ? headerBlockMatch[1] : "";
+
+        // SKU is directly under SKU heading (before Size / Qty / Color / Order No. / SF...)
+        let skuMatch = blockAfterHeadings.match(/^\s*([A-Za-z0-9_\-]+(?:\s+[A-Za-z0-9_\-]+)?)\s+(?:SF[A-Z0-9]+|\bFree\s*Size\b|\bSize\b|\bQty\b|\d+\b)/i)
+            || text.match(/\bSKU\b\s+([A-Za-z0-9_\-]+(?:\s+[A-Za-z0-9_\-]+)?)\s+(?:\bSize\b|\bQty\b|\bColor\b|\bOrder\s*No)/i)
+            || text.match(/\bSKU\b\s+([A-Za-z0-9_\-]+)/i);
         let sku = skuMatch ? skuMatch[1].trim() : `MEESHO_SKU_P${p}`;
 
-        // Qty right after "Qty" heading
-        let qtyMatch = text.match(/\bQty\b[\s:|]*(\d+)\b/i);
+        // Qty under Qty heading
+        let qtyMatch = blockAfterHeadings.match(/\b(\d+)\b/)
+            || text.match(/\bQty\b\s+(\d+)\b/i);
         let qty = qtyMatch ? parseInt(qtyMatch[1], 10) : 1;
         if(!qty || qty <= 0) qty = 1;
 
-        // Order No.: 18 digits before "_" and 1 digit after "_" (total 19 chars)
-        let orderNoMatch = text.match(/\b(\d{18}_\d)\b/);
+        // Order No. under Order No. heading: 18 digits before "_" and 1 digit after "_"
+        let orderNoMatch = blockAfterHeadings.match(/\b(\d{18}_\d)\b/)
+            || text.match(/\b(\d{18}_\d)\b/);
         let orderId = orderNoMatch ? orderNoMatch[1].trim() : "";
 
-        // Item Total: rightmost number on the "Total" row
+        // Item Total: rightmost/end number under "Total"
         let totalSectionMatch = text.match(/\bTotal\b([\s\S]*?)(?:\bTax\s+is\s+not\s+payable\b|\bThis\s+is\s+a\s+computer\b|$)/i);
         let totalSection = totalSectionMatch ? totalSectionMatch[1] : text;
         let amounts = [...totalSection.matchAll(/(?:Rs\.?|₹)?\s*([\d,]+\.\d{2})/gi)].map(m => m[1].replace(/,/g, ""));
