@@ -437,47 +437,41 @@ function calcPcsFromReplacement(repList, qty){
     return pack * qty;
 }
 
-/* HELPER: EXTRACT ITEMS WITH COORDINATES FROM PDF PAGE */
-async function getPageItems(page){
-    const viewport = page.getViewport({ scale: 1 });
-    const content = await page.getTextContent();
-    return content.items
-        .filter(item => item.str && item.str.trim() !== "")
-        .map(item => {
-            const tx = item.transform;
-            const x = tx[4];
-            // Normalize y so top of page has smaller y and bottom has larger y
-            const y = viewport.height - tx[5];
-            return {
-                str: item.str.trim(),
-                x: x,
-                y: y
-            };
-        });
-}
+/* HELPER: BUILD STRUCTURED LINES USING X/Y COORDINATES */
+function buildStructuredLines(items){
+    const cleanItems = items
+        .map(item => ({
+            str: (item.str || "").trim(),
+            x: item.transform ? item.transform[4] : 0,
+            y: item.transform ? item.transform[5] : 0,
+            w: item.width || 0,
+            h: item.height || 0
+        }))
+        .filter(it => it.str.length > 0);
 
-/* HELPER: FIND VALUE NEAR A LABEL IN PDF ITEMS */
-function findValueNearLabel(items, labelRegex, opts = {}){
-    const maxDx = opts.maxDx ?? 220;
-    const maxDy = opts.maxDy ?? 24;
+    cleanItems.sort((a, b) => {
+        if(Math.abs(b.y - a.y) > 4.5){
+            return b.y - a.y;
+        }
+        return a.x - b.x;
+    });
 
-    const label = items.find(it => labelRegex.test(it.str));
-    if(!label) return "";
+    const lines = [];
+    for(const item of cleanItems){
+        const lastLine = lines[lines.length - 1];
+        if(lastLine && Math.abs(lastLine.y - item.y) <= 4.5){
+            lastLine.items.push(item);
+        } else {
+            lines.push({ y: item.y, items: [item] });
+        }
+    }
 
-    const candidates = items
-        .filter(it => {
-            if(it === label) return false;
-            const dx = it.x - label.x;
-            const dy = Math.abs(it.y - label.y);
-            return dx >= -15 && dx <= maxDx && dy <= maxDy;
-        })
-        .sort((a, b) => {
-            const dyDiff = Math.abs(a.y - label.y) - Math.abs(b.y - label.y);
-            if(Math.abs(dyDiff) > 4) return dyDiff;
-            return a.x - b.x;
-        });
+    for(const line of lines){
+        line.items.sort((a, b) => a.x - b.x);
+        line.text = line.items.map(i => i.str).join(" ");
+    }
 
-    return candidates.length > 0 ? candidates[0].str.trim() : "";
+    return { cleanItems, lines };
 }
 
 /* =========================================================
@@ -613,8 +607,7 @@ async function extractAmazonSummaryData(pdf){
 }
 
 /* =========================================================
-   FLIPKART DATA EXTRACTION (1 PAGE = 1 ORDER)
-   - Qty is always 1 by default
+   FLIPKART DATA EXTRACTION (1 PAGE = 1 ORDER, QTY = 1)
    ========================================================= */
 async function extractFlipkartSummaryData(pdf){
     summary = [];
@@ -644,6 +637,7 @@ async function extractFlipkartSummaryData(pdf){
         let totalPriceMatch = text.match(/TOTAL\s*PRICE\s*[:\-]?\s*([\d,]+\.\d{2})/i);
         let fallbackTotal = totalPriceMatch ? totalPriceMatch[1].replace(/,/g, "") : 0;
 
+        // Qty is defaulted to 1 for Flipkart
         const qty = 1;
 
         if(itemMatches.length > 0){
@@ -694,48 +688,8 @@ async function extractFlipkartSummaryData(pdf){
 }
 
 /* =========================================================
-   MEESHO FIELD EXTRACTION HELPER (SKU, QTY, ORDER NO.)
-   ========================================================= */
-function extractFieldsFromPage(items, text, p) {
-  // 1. SKU
-  let sku = findValueNearLabel(items, /^SKU$/i, { maxDx: 220, maxDy: 24 });
-  if (!sku || /^\d{10,}$/.test(sku) || /^SF[A-Z0-9]+/i.test(sku)) {
-    let skuMatch = text.match(/\bSKU\b[\s:|]*([A-Za-z0-9_\-]+)(?=\s+(?:SF[A-Z0-9]+|\d{10,}|\bSize\b|\bQty\b|\bColor\b|\bOrder\s*No))/i);
-    if (!skuMatch) {
-      skuMatch = text.match(/\bSKU\b[\s:|]*([A-Za-z0-9_\-]+)/i);
-    }
-    sku = skuMatch && !/^\d{10,}$/.test(skuMatch[1]) ? skuMatch[1].trim() : `MEESHO_SKU_P${p}`;
-  }
-
-  // 2. Qty (prefer label section above TAX INVOICE)
-  const invoiceHeader = items.find((it) => /TAX\s+INVOICE/i.test(it.str));
-  const labelItems = invoiceHeader ? items.filter((it) => it.y < invoiceHeader.y) : items;
-
-  let qtyRaw = findValueNearLabel(labelItems, /^Qty$/i, { maxDx: 180, maxDy: 24 });
-  let qty = parseInt(qtyRaw, 10);
-  if (!qty || qty <= 0) {
-    const qtyMatch = text.match(/\bQty\b[\s:|]*(\d+)\b/i);
-    qty = qtyMatch ? parseInt(qtyMatch[1], 10) : 1;
-    if (!qty || qty <= 0) qty = 1;
-  }
-
-  // 3. Order No.
-  let orderId = findValueNearLabel(items, /Order\s*No\.?/i, { maxDx: 260, maxDy: 24 });
-  if (!/\d+_\d+/.test(orderId)) {
-    const subOrderMatch = text.match(/\b(\d{10,}_\d+)\b/);
-    if (subOrderMatch) {
-      orderId = subOrderMatch[1].trim();
-    } else if (!orderId) {
-      const poMatch = text.match(/\b(\d{12,})\b/);
-      orderId = poMatch ? poMatch[1].trim() : "";
-    }
-  }
-
-  return { orderId, sku, qty };
-}
-
-/* =========================================================
    MEESHO DATA EXTRACTION (1 PAGE = 1 ORDER)
+   SKU logic adopted from Label2XL coordinate + Product Details parser
    ========================================================= */
 async function extractMeeshoSummaryData(pdf){
     summary = [];
@@ -744,20 +698,82 @@ async function extractMeeshoSummaryData(pdf){
 
     for(let p=1; p<=pdf.numPages; p++){
         const page = await pdf.getPage(p);
-        const items = await getPageItems(page);
-        const text = items
-            .map(item => item.str)
-            .join(" ")
-            .replace(/\s+/g," ")
-            .trim();
+        const content = await page.getTextContent();
+        const { cleanItems, lines } = buildStructuredLines(content.items);
+        const fullText = lines.map(l => l.text).join("\n");
+        const flatText = fullText.replace(/\s+/g, " ").trim();
 
-        const { orderId, sku, qty } = extractFieldsFromPage(items, text, p);
+        // Isolate Product Details section before TAX INVOICE to avoid invoice table bleed
+        const productSectionMatch = fullText.match(
+            /Product Details([\s\S]*?)(?:TAX INVOICE|Original For Recipient|BILL TO\/SHIP TO|$)/i
+        );
+        const sectionText = productSectionMatch ? productSectionMatch[1] : fullText;
+        const sectionLines = sectionText
+            .split("\n")
+            .map(s => s.trim())
+            .filter(Boolean);
 
-        let dateMatch = text.match(/\bOrder\s*Date\b[\s:|]*([\d]{2}[\/\-.][\d]{2}[\/\-.][\d]{2,4})/i);
+        // Order Date right after "Order Date" heading
+        let dateMatch = flatText.match(/\bOrder\s*Date\b[\s:|]*([\d]{2}[\/\-.][\d]{2}[\/\-.][\d]{2,4})/i);
         let orderDate = dateMatch ? dateMatch[1].trim() : "";
 
-        let totalSectionMatch = text.match(/\bTotal\b([\s\S]*?)(?:\bTax\s+is\s+not\s+payable\b|\bThis\s+is\s+a\s+computer\b|$)/i);
-        let totalSection = totalSectionMatch ? totalSectionMatch[1] : text;
+        // SKU extraction using line/token logic + X/Y coordinate fallback
+        let sku = "";
+        const skuLineIdx = sectionLines.findIndex(l => /^SKU\b/i.test(l) || /\bSKU\b/i.test(l));
+        if(skuLineIdx !== -1){
+            const inlineSku = sectionLines[skuLineIdx].replace(/^.*?\bSKU\b:?\s*/i, "").trim();
+            if(inlineSku && !/^(Size|Qty|Color|Order)/i.test(inlineSku)){
+                sku = inlineSku.split(/\s+/)[0];
+            } else {
+                for(let i = skuLineIdx + 1; i < Math.min(skuLineIdx + 5, sectionLines.length); i++){
+                    const line = sectionLines[i];
+                    if(/^(Size|Qty|Color|Order\s*No|Free\s*Size|TAX\s*INVOICE)/i.test(line)){
+                        continue;
+                    }
+                    const firstToken = line.split(/\s+/)[0];
+                    if(firstToken && !/^\d{13,}$/.test(firstToken)){
+                        sku = firstToken;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if(!sku){
+            const skuHeaderItem = cleanItems.find(it => /^SKU$/i.test(it.str));
+            if(skuHeaderItem){
+                const belowItems = cleanItems
+                    .filter(
+                        it =>
+                            it.y < skuHeaderItem.y - 2 &&
+                            it.y > skuHeaderItem.y - 45 &&
+                            Math.abs(it.x - skuHeaderItem.x) < 60 &&
+                            !/^(Size|Qty|Color|Order|Free)$/i.test(it.str) &&
+                            !/^\d{13,}$/.test(it.str)
+                    )
+                    .sort((a, b) => b.y - a.y);
+                if(belowItems.length > 0){
+                    sku = belowItems[0].str;
+                }
+            }
+        }
+
+        if(!sku){
+            sku = `MEESHO_SKU_P${p}`;
+        }
+
+        // Qty right after "Qty" heading
+        let qtyMatch = flatText.match(/\bQty\b[\s:|]*(\d+)\b/i);
+        let qty = qtyMatch ? parseInt(qtyMatch[1], 10) : 1;
+        if(!qty || qty <= 0) qty = 1;
+
+        // Order No.: 18 digits before "_" and 1 digit after "_" (total 19 chars)
+        let orderNoMatch = flatText.match(/\b(\d{18}_\d)\b/);
+        let orderId = orderNoMatch ? orderNoMatch[1].trim() : "";
+
+        // Item Total: rightmost number on the "Total" row
+        let totalSectionMatch = flatText.match(/\bTotal\b([\s\S]*?)(?:\bTax\s+is\s+not\s+payable\b|\bThis\s+is\s+a\s+computer\b|$)/i);
+        let totalSection = totalSectionMatch ? totalSectionMatch[1] : flatText;
         let amounts = [...totalSection.matchAll(/(?:Rs\.?|₹)?\s*([\d,]+\.\d{2})/gi)].map(m => m[1].replace(/,/g, ""));
         let itemTotal = amounts.length > 0 ? amounts[amounts.length - 1] : 0;
 
