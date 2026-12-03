@@ -427,6 +427,43 @@ async function loadAllCSVs(){
 }
 loadAllCSVs();
 
+/* HELPER: BUILD STRUCTURED LINES WITH X/Y COORDINATES */
+function buildStructuredLines(items){
+    const cleanItems = items
+        .map((item) => ({
+            str: (item.str || '').trim(),
+            x: item.transform ? item.transform[4] : 0,
+            y: item.transform ? item.transform[5] : 0,
+            w: item.width || 0,
+            h: item.height || 0
+        }))
+        .filter((it) => it.str.length > 0);
+
+    cleanItems.sort((a, b) => {
+        if (Math.abs(b.y - a.y) > 4.5) {
+            return b.y - a.y;
+        }
+        return a.x - b.x;
+    });
+
+    const lines = [];
+    for (const item of cleanItems) {
+        const lastLine = lines[lines.length - 1];
+        if (lastLine && Math.abs(lastLine.y - item.y) <= 4.5) {
+            lastLine.items.push(item);
+        } else {
+            lines.push({ y: item.y, items: [item] });
+        }
+    }
+
+    for (const line of lines) {
+        line.items.sort((a, b) => a.x - b.x);
+        line.text = line.items.map((i) => i.str).join(' ');
+    }
+
+    return { cleanItems, lines };
+}
+
 /* HELPER: CALCULATE PCS FROM REPLACEMENT MAPPING & QTY */
 function calcPcsFromReplacement(repList, qty){
     let pack = 0;
@@ -435,43 +472,6 @@ function calcPcsFromReplacement(repList, qty){
         pack += m ? parseInt(m[1]) : 1;
     });
     return pack * qty;
-}
-
-/* HELPER: BUILD STRUCTURED LINES USING X/Y COORDINATES */
-function buildStructuredLines(items){
-    const cleanItems = items
-        .map(item => ({
-            str: (item.str || "").trim(),
-            x: item.transform ? item.transform[4] : 0,
-            y: item.transform ? item.transform[5] : 0,
-            w: item.width || 0,
-            h: item.height || 0
-        }))
-        .filter(it => it.str.length > 0);
-
-    cleanItems.sort((a, b) => {
-        if(Math.abs(b.y - a.y) > 4.5){
-            return b.y - a.y;
-        }
-        return a.x - b.x;
-    });
-
-    const lines = [];
-    for(const item of cleanItems){
-        const lastLine = lines[lines.length - 1];
-        if(lastLine && Math.abs(lastLine.y - item.y) <= 4.5){
-            lastLine.items.push(item);
-        } else {
-            lines.push({ y: item.y, items: [item] });
-        }
-    }
-
-    for(const line of lines){
-        line.items.sort((a, b) => a.x - b.x);
-        line.text = line.items.map(i => i.str).join(" ");
-    }
-
-    return { cleanItems, lines };
 }
 
 /* =========================================================
@@ -607,7 +607,8 @@ async function extractAmazonSummaryData(pdf){
 }
 
 /* =========================================================
-   FLIPKART DATA EXTRACTION (1 PAGE = 1 ORDER, QTY = 1)
+   FLIPKART DATA EXTRACTION (1 PAGE = 1 ORDER)
+   - Qty logic removed: default Qty = 1
    ========================================================= */
 async function extractFlipkartSummaryData(pdf){
     summary = [];
@@ -637,16 +638,15 @@ async function extractFlipkartSummaryData(pdf){
         let totalPriceMatch = text.match(/TOTAL\s*PRICE\s*[:\-]?\s*([\d,]+\.\d{2})/i);
         let fallbackTotal = totalPriceMatch ? totalPriceMatch[1].replace(/,/g, "") : 0;
 
-        // Qty is defaulted to 1 for Flipkart
-        const qty = 1;
-
         if(itemMatches.length > 0){
             itemMatches.forEach((m, idx) => {
                 let sku = m[1].replace(/\s+/g, " ").trim();
                 let tailText = m[2] || "";
 
                 let nums = [...tailText.matchAll(/-?[\d,]+\.\d{2}|\b\d+\b/g)].map(x => x[0].replace(/,/g, ""));
-                let itemTotal = nums.length > 0 ? nums[nums.length - 1] : fallbackTotal;
+
+                let qty = 1;
+                let itemTotal = nums.length >= 2 ? nums[nums.length - 1] : fallbackTotal;
 
                 let rep = flipkartSkuMap[sku] || [sku];
                 let pcs = calcPcsFromReplacement(rep, qty);
@@ -666,6 +666,7 @@ async function extractFlipkartSummaryData(pdf){
         } else {
             let fallbackSkuMatch = productSection.match(/\|\s*([^|\n]+?)\s*\|/);
             let sku = fallbackSkuMatch ? fallbackSkuMatch[1].replace(/\s+/g, " ").trim() : `FLIPKART_SKU_P${p}`;
+            let qty = 1;
 
             let rep = flipkartSkuMap[sku] || [sku];
             let pcs = calcPcsFromReplacement(rep, qty);
@@ -689,7 +690,7 @@ async function extractFlipkartSummaryData(pdf){
 
 /* =========================================================
    MEESHO DATA EXTRACTION (1 PAGE = 1 ORDER)
-   SKU logic adopted from Label2XL coordinate + Product Details parser
+   - Single Order Date logic: directly below "Order Date" heading
    ========================================================= */
 async function extractMeeshoSummaryData(pdf){
     summary = [];
@@ -700,38 +701,52 @@ async function extractMeeshoSummaryData(pdf){
         const page = await pdf.getPage(p);
         const content = await page.getTextContent();
         const { cleanItems, lines } = buildStructuredLines(content.items);
-        const fullText = lines.map(l => l.text).join("\n");
-        const flatText = fullText.replace(/\s+/g, " ").trim();
+        const fullText = lines.map((l) => l.text).join('\n');
 
-        // Isolate Product Details section before TAX INVOICE to avoid invoice table bleed
+        // 1. ORDER DATE: single logic directly below "Order Date" column header
+        let orderDate = "";
+        const orderDateHeader = cleanItems.find((it) => /^Order\s*Date$/i.test(it.str));
+        if(orderDateHeader){
+            const dateBelowItems = cleanItems
+                .filter(
+                    (it) =>
+                        it.y < orderDateHeader.y - 2 &&
+                        it.y > orderDateHeader.y - 60 &&
+                        Math.abs(it.x - orderDateHeader.x) < 60 &&
+                        /\b\d{2}[\/\-.]\d{2}[\/\-.]\d{2,4}\b/.test(it.str)
+                )
+                .sort((a, b) => b.y - a.y);
+
+            if(dateBelowItems.length > 0){
+                const m = dateBelowItems[0].str.match(/\b(\d{2}[\/\-.]\d{2}[\/\-.]\d{2,4})\b/);
+                if(m) orderDate = m[1];
+            }
+        }
+
+        // 2. SKU EXTRACTION (Product Details + X/Y coordinate logic)
         const productSectionMatch = fullText.match(
             /Product Details([\s\S]*?)(?:TAX INVOICE|Original For Recipient|BILL TO\/SHIP TO|$)/i
         );
         const sectionText = productSectionMatch ? productSectionMatch[1] : fullText;
         const sectionLines = sectionText
-            .split("\n")
-            .map(s => s.trim())
+            .split('\n')
+            .map((s) => s.trim())
             .filter(Boolean);
 
-        // Order Date right after "Order Date" heading
-        let dateMatch = flatText.match(/\bOrder\s*Date\b[\s:|]*([\d]{2}[\/\-.][\d]{2}[\/\-.][\d]{2,4})/i);
-        let orderDate = dateMatch ? dateMatch[1].trim() : "";
-
-        // SKU extraction using line/token logic + X/Y coordinate fallback
-        let sku = "";
-        const skuLineIdx = sectionLines.findIndex(l => /^SKU\b/i.test(l) || /\bSKU\b/i.test(l));
-        if(skuLineIdx !== -1){
-            const inlineSku = sectionLines[skuLineIdx].replace(/^.*?\bSKU\b:?\s*/i, "").trim();
-            if(inlineSku && !/^(Size|Qty|Color|Order)/i.test(inlineSku)){
+        let sku = '';
+        const skuLineIdx = sectionLines.findIndex((l) => /^SKU\b/i.test(l) || /\bSKU\b/i.test(l));
+        if (skuLineIdx !== -1) {
+            const inlineSku = sectionLines[skuLineIdx].replace(/^.*?\bSKU\b:?\s*/i, '').trim();
+            if (inlineSku && !/^(Size|Qty|Color|Order)/i.test(inlineSku)) {
                 sku = inlineSku.split(/\s+/)[0];
             } else {
-                for(let i = skuLineIdx + 1; i < Math.min(skuLineIdx + 5, sectionLines.length); i++){
+                for (let i = skuLineIdx + 1; i < Math.min(skuLineIdx + 5, sectionLines.length); i++) {
                     const line = sectionLines[i];
-                    if(/^(Size|Qty|Color|Order\s*No|Free\s*Size|TAX\s*INVOICE)/i.test(line)){
+                    if (/^(Size|Qty|Color|Order\s*No|Free\s*Size|TAX\s*INVOICE)/i.test(line)) {
                         continue;
                     }
                     const firstToken = line.split(/\s+/)[0];
-                    if(firstToken && !/^\d{13,}$/.test(firstToken)){
+                    if (firstToken && !/^\d{13,}$/.test(firstToken)) {
                         sku = firstToken;
                         break;
                     }
@@ -739,41 +754,38 @@ async function extractMeeshoSummaryData(pdf){
             }
         }
 
-        if(!sku){
-            const skuHeaderItem = cleanItems.find(it => /^SKU$/i.test(it.str));
-            if(skuHeaderItem){
+        if (!sku) {
+            const skuHeaderItem = cleanItems.find((it) => /^SKU$/i.test(it.str));
+            if (skuHeaderItem) {
                 const belowItems = cleanItems
                     .filter(
-                        it =>
+                        (it) =>
                             it.y < skuHeaderItem.y - 2 &&
                             it.y > skuHeaderItem.y - 45 &&
                             Math.abs(it.x - skuHeaderItem.x) < 60 &&
-                            !/^(Size|Qty|Color|Order|Free)$/i.test(it.str) &&
-                            !/^\d{13,}$/.test(it.str)
+                            !/^(Size|Qty|Color|Order|Free)$/i.test(it.str)
                     )
                     .sort((a, b) => b.y - a.y);
-                if(belowItems.length > 0){
+                if (belowItems.length > 0) {
                     sku = belowItems[0].str;
                 }
             }
         }
 
-        if(!sku){
-            sku = `MEESHO_SKU_P${p}`;
-        }
+        if(!sku) sku = `MEESHO_SKU_P${p}`;
 
-        // Qty right after "Qty" heading
-        let qtyMatch = flatText.match(/\bQty\b[\s:|]*(\d+)\b/i);
+        // 3. QTY
+        let qtyMatch = fullText.match(/\bQty\b[\s:|]*(\d+)\b/i);
         let qty = qtyMatch ? parseInt(qtyMatch[1], 10) : 1;
         if(!qty || qty <= 0) qty = 1;
 
-        // Order No.: 18 digits before "_" and 1 digit after "_" (total 19 chars)
-        let orderNoMatch = flatText.match(/\b(\d{18}_\d)\b/);
+        // 4. ORDER NO. (18 digits before "_" and 1 digit after "_")
+        let orderNoMatch = fullText.match(/\b(\d{18}_\d)\b/);
         let orderId = orderNoMatch ? orderNoMatch[1].trim() : "";
 
-        // Item Total: rightmost number on the "Total" row
-        let totalSectionMatch = flatText.match(/\bTotal\b([\s\S]*?)(?:\bTax\s+is\s+not\s+payable\b|\bThis\s+is\s+a\s+computer\b|$)/i);
-        let totalSection = totalSectionMatch ? totalSectionMatch[1] : flatText;
+        // 5. ITEM TOTAL (rightmost amount on "Total" row)
+        let totalSectionMatch = fullText.match(/\bTotal\b([\s\S]*?)(?:\bTax\s+is\s+not\s+payable\b|\bThis\s+is\s+a\s+computer\b|$)/i);
+        let totalSection = totalSectionMatch ? totalSectionMatch[1] : fullText;
         let amounts = [...totalSection.matchAll(/(?:Rs\.?|₹)?\s*([\d,]+\.\d{2})/gi)].map(m => m[1].replace(/,/g, ""));
         let itemTotal = amounts.length > 0 ? amounts[amounts.length - 1] : 0;
 
