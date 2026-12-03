@@ -570,70 +570,12 @@ async function extractAmazonSummaryData(pdf){
 }
 
 /* =========================================================
-   MEESHO DATA EXTRACTION (1 PAGE = 1 ORDER)
-   Sample: Sub_Order_Labels_9eedc327-0679-4898-8ffc-6aa08fab3b92.pdf
-   ========================================================= */
-async function extractMeeshoSummaryData(pdf){
-    summary = [];
-    serial = 1;
-    orderNumber = 1;
-
-    for(let p=1; p<=pdf.numPages; p++){
-        const page = await pdf.getPage(p);
-        const content = await page.getTextContent();
-        const text = content.items
-            .map(item => item.str)
-            .join(" ")
-            .replace(/\s+/g," ")
-            .trim();
-
-        // Order Date: e.g. "03.12.2026"
-        let orderDateMatch = text.match(/Order\s*Date\s*(?:Invoice\s*Date)?\s*[:\-]?\s*([\d]{1,2}[\/\-.][\d]{1,2}[\/\-.][\d]{2,4})/i)
-            || text.match(/\b([\d]{1,2}\.[\d]{1,2}\.[\d]{4})\b/);
-        let orderDate = orderDateMatch ? orderDateMatch[1].trim() : "";
-
-        // Order ID / Sub Order No: e.g. "359782215428318656" or "359782215428318656_1"
-        let orderIdMatch = text.match(/Order\s*No\.?\s*([0-9]+(?:_[0-9]+)?)/i)
-            || text.match(/Purchase\s*Order\s*No\.?\s*(?:Invoice\s*No\.?)?\s*(?:Order\s*Date)?\s*(?:Invoice\s*Date)?\s*([0-9]{8,})/i);
-        let orderId = orderIdMatch ? orderIdMatch[1].trim() : "";
-
-        // SKU: e.g. "WHITW-LID-01" after "SKU"
-        let skuMatch = text.match(/\bSKU\b\s*([A-Za-z0-9_\-\/]+)/i);
-        let sku = skuMatch ? skuMatch[1].trim() : `MEESHO_PAGE_${p}`;
-
-        // Qty: e.g. "Qty 1" or "HSN ... 1 Rs."
-        let qtyMatch = text.match(/\bQty\b\s*(\d+)/i)
-            || text.match(/\b\d{6,8}\s+(\d+)\s+Rs\.?/i);
-        let qty = qtyMatch ? parseInt(qtyMatch[1]) : 1;
-        if(!qty || qty <= 0) qty = 1;
-
-        // Item Total: e.g. item row total "Rs. 108.03", fallback to overall "Total ... Rs.119.03"
-        let itemRowTotalMatch = text.match(/HSN\s+[\d\w]+\s+\d+\s+Rs\.?\s*[\d,.]+\s+Rs\.?\s*[\d,.]+\s+Rs\.?\s*[\d,.]+\s+Rs\.?\s*[\d,.]+\s+Rs\.?\s*([\d,]+\.\d{2})/i);
-        let overallTotalMatch = text.match(/\bTotal\b\s*(?:Rs\.?\s*[\d,.]+\s*){1,2}([\d,]+\.\d{2})/i);
-        let itemTotal = itemRowTotalMatch
-            ? itemRowTotalMatch[1].replace(/,/g, "")
-            : (overallTotalMatch ? overallTotalMatch[1].replace(/,/g, "") : 0);
-
-        let rep = meeshoSkuMap[sku] || [sku];
-        let pcs = calcPcsFromReplacement(rep, qty);
-
-        summary.push({
-            order: orderNumber++,
-            orderDate: orderDate,
-            orderId: orderId,
-            sno: serial++,
-            code: sku,
-            replacement: rep.join(", "),
-            qty: qty,
-            pcs: pcs,
-            itemTotal: itemTotal
-        });
-    }
-}
-
-/* =========================================================
-   FLIPKART DATA EXTRACTION (1 PAGE = 1 ORDER)
-   Sample: invoice_labels_1796273029385.pdf
+   FLIPKART DATA EXTRACTION (1 PAGE = 1 ORDER, MULTI-ITEM SAFE)
+   Sample format:
+   Order Id: OD439312134035169100
+   Order Date: 03-12-2026, 08:17 AM
+   SKU ID Description ... 1 BLACK NEW GLOVES (PACK OF 1) | ...
+   TOTAL PRICE: 115.00
    ========================================================= */
 async function extractFlipkartSummaryData(pdf){
     summary = [];
@@ -649,33 +591,127 @@ async function extractFlipkartSummaryData(pdf){
             .replace(/\s+/g," ")
             .trim();
 
-        // Order Date: e.g. "Order Date: 03-12-2026, 08:17 AM" -> "03-12-2026"
-        let orderDateMatch = text.match(/Order\s*Date\s*[:\-]?\s*([\d]{1,2}[\/\-.][\d]{1,2}[\/\-.][\d]{2,4})/i);
-        let orderDate = orderDateMatch ? orderDateMatch[1].trim() : "";
-
-        // Order ID: e.g. "Order Id: OD439312134035169100"
-        let orderIdMatch = text.match(/Order\s*I[dD]\s*[:\-]?\s*(OD[A-Z0-9]+)/i)
-            || text.match(/\b(OD\d{10,})\b/i);
+        let orderIdMatch = text.match(/Order\s*Id\s*[:\-]?\s*(OD[A-Z0-9]+|[A-Z0-9\-]{6,})/i);
         let orderId = orderIdMatch ? orderIdMatch[1].trim() : "";
 
-        // SKU: e.g. "BLACK NEW GLOVES (PACK OF 1)"
-        let skuMatch = text.match(/SKU\s*ID\s*Description\s*\d+\s+([A-Z0-9][A-Z0-9 \-\/\(\)]+?)\s*\|/i)
-            || text.match(/([A-Z0-9][A-Z0-9 \-\/\(\)]+?\(PACK OF \d+\))/i)
-            || text.match(/\bSKU(?:\s*ID)?\s*[:\-]?\s*([A-Za-z0-9_\-\/]+)/i);
-        let sku = skuMatch ? skuMatch[1].trim() : `FLIPKART_PAGE_${p}`;
+        let dateMatch = text.match(/Order\s*Date\s*[:\-]?\s*([\d]{1,2}[\/\-.][\d]{1,2}[\/\-.][\d]{2,4})/i);
+        let orderDate = dateMatch ? dateMatch[1].trim() : "";
 
-        // Qty: e.g. "TOTAL QTY: 1" or "QTY 1"
-        let qtyMatch = text.match(/TOTAL\s*QTY\s*[:\-]?\s*(\d+)/i)
-            || text.match(/\bQTY\b\s*[:\-]?\s*(\d+)/i);
+        // Extract SKUs from SKU ID section: starts after item index number (e.g. "1 ") and ends before "|"
+        let skus = [];
+        let skuSectionMatch = text.match(/SKU\s*ID\s+Description\s+(.*?)(?:59311227291456|Not for resale|QTY|Tax Invoice)/i);
+        let skuSection = skuSectionMatch ? skuSectionMatch[1] : text;
+
+        let skuMatches = [...skuSection.matchAll(/(?:^|\s)(\d{1,2})\s+([^|]+?)\s*\|/g)];
+        skuMatches.forEach(m => {
+            let candidate = m[2].replace(/\s+/g, " ").trim();
+            // Avoid matching invoice/table description lines that aren't SKUs
+            if(candidate && !/^(Product|Description|Qty|Gross|Discount|Taxable|IGST|CESS|Total|IMEI)/i.test(candidate)){
+                skus.push(candidate);
+            }
+        });
+
+        if(skus.length === 0){
+            let fallbackMatch = text.match(/(?:^|\s)1\s+([A-Z0-9][A-Z0-9\s()\-]+?)\s*\|/);
+            if(fallbackMatch){
+                skus.push(fallbackMatch[1].replace(/\s+/g, " ").trim());
+            } else {
+                skus.push(`FLIPKART_SKU_P${p}`);
+            }
+        }
+
+        // Extract item totals / total price
+        let totalPriceMatch = text.match(/TOTAL\s*PRICE\s*[:\-]?\s*([\d,]+\.\d{2})/i);
+        let orderTotalPrice = totalPriceMatch ? totalPriceMatch[1].replace(/,/g, "") : "";
+
+        // Line items in invoice table: "<SKU> | ... | <Qty> | <Gross> | <Discount> | <Taxable> | <IGST> | <CESS> | <Total>"
+        let lineRows = [...text.matchAll(/([A-Z0-9][A-Z0-9\s()\-]+?)\s*\|\s*(?:\|\s*)?HSN:[^\d|]*\|\s*IGST:[^\d|]*\|\s*CESS:[^\d|]*\|\s*(\d+)\s*\|\s*([\d,]+\.\d{2})\s*\|\s*(-?[\d,]+\.\d{2})\s*\|\s*([\d,]+\.\d{2})\s*\|\s*([\d,]+\.\d{2})\s*\|\s*([\d,]+\.\d{2})\s*\|\s*([\d,]+\.\d{2})/gi)];
+
+        for(let k=0; k<skus.length; k++){
+            let sku = skus[k];
+            let matchedRow = lineRows.find(r => r[1].trim().toLowerCase() === sku.toLowerCase()) || lineRows[k];
+
+            let qty = matchedRow
+                ? parseInt(matchedRow[2])
+                : (k === 0 && text.match(/\bTOTAL\s*QTY\s*[:\-]?\s*(\d+)/i)
+                    ? parseInt(text.match(/\bTOTAL\s*QTY\s*[:\-]?\s*(\d+)/i)[1])
+                    : 1);
+            if(!qty || qty <= 0) qty = 1;
+
+            let rep = flipkartSkuMap[sku] || [sku];
+            let pcs = calcPcsFromReplacement(rep, qty);
+
+            let itemTotal = matchedRow
+                ? matchedRow[9].replace(/,/g, "")
+                : (k === 0 ? orderTotalPrice : 0);
+
+            summary.push({
+                order: k === 0 ? orderNumber : "",
+                orderDate: k === 0 ? orderDate : "",
+                orderId: k === 0 ? orderId : "",
+                sno: serial++,
+                code: sku,
+                replacement: rep.join(", "),
+                qty: qty,
+                pcs: pcs,
+                itemTotal: itemTotal
+            });
+        }
+
+        orderNumber++;
+    }
+}
+
+/* =========================================================
+   MEESHO DATA EXTRACTION (1 PAGE = 1 ORDER)
+   Sample format:
+   SKU WHITW-LID-01 ... Qty 1 ... Order No. White 359782215428318656_1
+   Invoice row: 359782215428318656 | fmshu27164 | 03.12.2026 | 03.12.2026
+   Total ... Rs.18.16 | Rs.119.03
+   ========================================================= */
+async function extractMeeshoSummaryData(pdf){
+    summary = [];
+    serial = 1;
+    orderNumber = 1;
+
+    for(let p=1; p<=pdf.numPages; p++){
+        const page = await pdf.getPage(p);
+        const content = await page.getTextContent();
+        const text = content.items
+            .map(item => item.str)
+            .join(" ")
+            .replace(/\s+/g," ")
+            .trim();
+
+        // Order ID from label "Order No." (e.g. 359782215428318656_1) or invoice number row
+        let labelOrderMatch = text.match(/Order\s*No\.?\s+(?:[A-Za-z]+\s+)?(\d{10,}(?:_\d+)?)/i);
+        let invoiceOrderMatch = text.match(/\b(\d{12,})\s*\|\s*[A-Za-z0-9]+\s*\|\s*([\d]{2}\.[\d]{2}\.[\d]{4})\s*\|\s*([\d]{2}\.[\d]{2}\.[\d]{4})/);
+
+        let orderId = labelOrderMatch
+            ? labelOrderMatch[1].trim()
+            : (invoiceOrderMatch ? invoiceOrderMatch[1].trim() : "");
+
+        let orderDate = invoiceOrderMatch
+            ? invoiceOrderMatch[2].trim()
+            : ((text.match(/Order\s*Date\s*[:\-]?\s*([\d]{2}[\/\-.][\d]{2}[\/\-.][\d]{2,4})/i) || [])[1] || "");
+
+        // SKU after "SKU" keyword (e.g. WHITW-LID-01)
+        let skuMatch = text.match(/\bSKU\s+([A-Za-z0-9_\-]+(?:\s+[A-Za-z0-9_\-]+)?)\s+(?:SF[A-Z0-9]+|Size|Qty|Color|Order\s*No)/i);
+        if(!skuMatch){
+            skuMatch = text.match(/\bSKU\s+([A-Za-z0-9_\-]+)/i);
+        }
+        let sku = skuMatch ? skuMatch[1].trim() : `MEESHO_SKU_P${p}`;
+
+        // Qty in label ("Qty 1")
+        let qtyMatch = text.match(/\bQty\s+(\d+)\b/i);
         let qty = qtyMatch ? parseInt(qtyMatch[1]) : 1;
         if(!qty || qty <= 0) qty = 1;
 
-        // Item Total: e.g. "TOTAL PRICE: 115.00" or row total before "IMEI/SrNo"
-        let totalPriceMatch = text.match(/TOTAL\s*PRICE\s*[:\-]?\s*(?:Rs\.?|₹)?\s*([\d,]+\.\d{2})/i)
-            || text.match(/([\d,]+\.\d{2})\s*IMEI\/SrNo/i);
-        let itemTotal = totalPriceMatch ? totalPriceMatch[1].replace(/,/g, "") : 0;
+        // Item Total from final "Total" line (e.g. Total ... Rs.18.16 | Rs.119.03 -> 119.03)
+        let totalRowMatch = text.match(/\bTotal\b(?:\s*\|)*\s*(?:Rs\.?\s*[\d,]+\.\d{2}\s*\|\s*)?Rs\.?\s*([\d,]+\.\d{2})/i);
+        let itemTotal = totalRowMatch ? totalRowMatch[1].replace(/,/g, "") : 0;
 
-        let rep = flipkartSkuMap[sku] || [sku];
+        let rep = meeshoSkuMap[sku] || [sku];
         let pcs = calcPcsFromReplacement(rep, qty);
 
         summary.push({
