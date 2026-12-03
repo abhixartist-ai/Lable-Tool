@@ -229,7 +229,7 @@ animation:spin 1s linear infinite;
 <div class="card">
 
   <h2 class="normal-heading">
-  🚀 Amazon / Flipkart Label Tool
+  🚀 Amazon / Flipkart / Meesho Label Tool
   </h2>
 
   <div id="dropZone">
@@ -239,9 +239,8 @@ animation:spin 1s linear infinite;
 
   <p id="status"></p>
 
-  <button class="btn" onclick="processPDF()">Print Amazon Labels</button>
-  <button class="btn" onclick="processFlipkart()">Print Flipkart Labels</button>
-  <button class="btn" onclick="processMeesho()">Print Meesho Labels</button>
+  <!-- ONLY 2 BUTTONS -->
+  <button class="btn" onclick="printLabels()">Print Labels</button>
   <button class="btn" onclick="downloadSummary()">Download Summary Excel</button>
 
 </div>
@@ -302,8 +301,15 @@ setInterval(updateTime,1000)
 function showLoader(){document.getElementById("loader").style.display="flex"}
 function hideLoader(){document.getElementById("loader").style.display="none"}
 
-/* FILE */
-let pdfBuffer,asinMap={},summary=[],serial=1,orderNumber=1
+/* STATE & MAPS */
+let pdfBuffer
+let asinMap = {}
+let flipkartSkuMap = {}
+let meeshoSkuMap = {}
+let summary = []
+let serial = 1
+let orderNumber = 1
+let uploadedPlatform = "" // "amazon" | "meesho" | "flipkart" | ""
 
 const dropZone=document.getElementById("dropZone")
 const fileInput=document.getElementById("pdfUpload")
@@ -331,44 +337,364 @@ dropZone.classList.add("uploaded")
 handleFile({target:{files:[e.dataTransfer.files[0]]}})
 })
 
+function detectPlatformFromFilename(filename){
+    let baseName = filename.replace(/\.pdf$/i, "").trim();
+    let lowerName = baseName.toLowerCase();
+
+    if(/^\d+$/.test(baseName)){
+        return "amazon";
+    } else if(lowerName.startsWith("sub")){
+        return "meesho";
+    } else if(lowerName.startsWith("invoice")){
+        return "flipkart";
+    } else {
+        return "";
+    }
+}
+
 function handleFile(e){
 let file=e.target.files[0]
 if(!file)return
 
 showLoader()
 
+summary = [];
+serial = 1;
+orderNumber = 1;
+uploadedPlatform = detectPlatformFromFilename(file.name)
+
 let reader=new FileReader()
 reader.onload=function(){
 pdfBuffer=this.result
-document.getElementById("status").innerText="PDF Loaded"
-document.getElementById("dropText").innerText="✔ "+file.name
+
+let statusText = uploadedPlatform
+    ? `${uploadedPlatform.toUpperCase()} PDF Loaded`
+    : "Unknown Format PDF Loaded";
+
+document.getElementById("status").innerText = statusText
+document.getElementById("dropText").innerText = "✔ " + file.name
 hideLoader()
 }
 reader.readAsArrayBuffer(file)
 }
 
-/* CSV */
-async function loadCSV(){
-let res=await fetch("asin_map.csv")
-let text=res?await res.text():""
-text.split("\n").slice(1).forEach(r=>{
-let c=r.split(",")
-if(c.length>=2){
-if(!asinMap[c[0].trim()]) asinMap[c[0].trim()]=[]
-asinMap[c[0].trim()].push(c[1].trim())
+/* UNIFIED PRINT BUTTON HANDLER */
+function printLabels(){
+    if(!pdfBuffer){
+        alert("Upload PDF first");
+        return;
+    }
+
+    if(uploadedPlatform === "amazon"){
+        processPDF();
+    } else if(uploadedPlatform === "meesho"){
+        processMeesho();
+    } else if(uploadedPlatform === "flipkart"){
+        processFlipkart();
+    } else {
+        alert("PDF filename format recognized nahi hua!\n\n- Amazon ke liye: Sirf numbers (e.g., 12345.pdf)\n- Meesho ke liye: 'sub' se start (e.g., sub_order.pdf)\n- Flipkart ke liye: 'invoice' se start (e.g., invoice_123.pdf)");
+    }
 }
-})
+
+/* CSV LOADERS */
+async function parseMappingCSV(url, targetMap){
+    try{
+        let res = await fetch(url);
+        if(!res || !res.ok) return;
+        let text = await res.text();
+        text.split(/\r?\n/).slice(1).forEach(r=>{
+            if(!r.trim()) return;
+            let c = r.split(",");
+            if(c.length >= 2){
+                let key = c[0].trim();
+                let val = c.slice(1).join(",").trim();
+                if(!key || !val) return;
+                if(!targetMap[key]) targetMap[key] = [];
+                targetMap[key].push(val);
+            }
+        });
+    } catch(err){
+        console.warn("CSV load warning for " + url, err);
+    }
 }
-loadCSV()
+
+async function loadAllCSVs(){
+    await Promise.all([
+        parseMappingCSV("asin_map.csv", asinMap),
+        parseMappingCSV("flipkart_sku_map.csv", flipkartSkuMap),
+        parseMappingCSV("meesho_sku_map.csv", meeshoSkuMap)
+    ]);
+}
+loadAllCSVs();
+
+/* HELPER: CALCULATE PCS FROM REPLACEMENT MAPPING & QTY */
+function calcPcsFromReplacement(repList, qty){
+    let pack = 0;
+    repList.forEach(r => {
+        let m = r.match(/(\d+)$/);
+        pack += m ? parseInt(m[1]) : 1;
+    });
+    return pack * qty;
+}
 
 /* =========================================================
-   AMAZON PROCESS PDF - FINAL MULTI-PAGE FIX
-   Handles:
-   Label + Invoice 1/1
-   Label + Invoice 1/2 + Invoice 2/2
-   Label + Invoice 1/3 + Invoice 2/3 + Invoice 3/3
+   AMAZON DATA EXTRACTION (USED BY BOTH PRINT & EXCEL)
    ========================================================= */
+async function extractAmazonSummaryData(pdf){
+    summary = [];
+    serial = 1;
+    orderNumber = 1;
 
+    let pageTexts = [];
+
+    for(let p=1; p<=pdf.numPages; p++){
+        const page = await pdf.getPage(p);
+        const content = await page.getTextContent();
+        const text = content.items
+            .map(item => item.str)
+            .join(" ")
+            .replace(/\s+/g," ")
+            .trim();
+
+        pageTexts.push(text);
+    }
+
+    function getInvoicePageInfo(text){
+        const match = text.match(/Page\s*(\d+)\s*of\s*(\d+)/i);
+        if(!match) return null;
+        return {
+            current: parseInt(match[1]),
+            total: parseInt(match[2])
+        };
+    }
+
+    let extractedOrders = [];
+    let i = 0;
+
+    while(i < pdf.numPages){
+        let currentText = pageTexts[i];
+
+        if(
+            !currentText.includes("Tax Invoice") &&
+            i + 1 < pdf.numPages &&
+            pageTexts[i + 1].includes("Tax Invoice")
+        ){
+            const labelPageIndex = i;
+            const firstInvoiceIndex = i + 1;
+            const firstInvoiceText = pageTexts[firstInvoiceIndex];
+
+            const pageInfo = getInvoicePageInfo(firstInvoiceText);
+            let invoicePages = [];
+
+            if(pageInfo){
+                const totalPages = pageInfo.total;
+                for(let x = 0; x < totalPages; x++){
+                    const invoiceIndex = firstInvoiceIndex + x;
+                    if(invoiceIndex >= pdf.numPages) break;
+                    if(pageTexts[invoiceIndex].includes("Tax Invoice")){
+                        invoicePages.push(invoiceIndex);
+                    }
+                }
+            }
+
+            if(invoicePages.length === 0){
+                invoicePages.push(firstInvoiceIndex);
+            }
+
+            let invText = "";
+            invoicePages.forEach(invoiceIndex => {
+                invText += " " + pageTexts[invoiceIndex];
+            });
+            invText = invText.replace(/\s+/g," ").trim();
+
+            let orderMatch = invText.match(/Order\s*(ID|Number)\s*[:\s]*([A-Z0-9\-]+)/i);
+            let orderId = orderMatch ? orderMatch[2] : "";
+
+            let dateMatch = invText.match(/Order\s*Date\s*[:\s]*([\d]{1,2}\.[\d]{1,2}\.[\d]{4})/i);
+            let orderDate = dateMatch ? dateMatch[1] : "";
+
+            let asin = [...invText.matchAll(/ (B0[A-Z0-9]{8}) /gi)];
+
+            let qty = [...invText.matchAll(/₹[\d,.]+\s+-?₹?[\d,.]+\s+(\d+)\s+₹/g)];
+            if(qty.length < asin.length){
+                qty = [...invText.matchAll(/₹[\d,.]+\s+(\d+)\s+₹/g)];
+            }
+
+            let priceMatch = [...invText.matchAll(/₹\s*([\d,]+\.\d{2})/g)];
+            let items = [];
+
+            for(let k=0; k<asin.length; k++){
+                let s = asin[k][1].trim();
+                let q = qty[k] ? parseInt(qty[k][1]) : 1;
+                if(!q || q <= 0) q = 1;
+
+                let rep = asinMap[s] || [s];
+                let pcs = calcPcsFromReplacement(rep, q);
+                let itemTotal = priceMatch[(k * 4) + 3]
+                    ? priceMatch[(k * 4) + 3][1].replace(/,/g,"")
+                    : 0;
+
+                items.push({
+                    name: rep.join(", "),
+                    qty: q,
+                    pcs: pcs
+                });
+
+                summary.push({
+                    order: k === 0 ? orderNumber : "",
+                    orderId: k === 0 ? orderId : "",
+                    orderDate: k === 0 ? orderDate : "",
+                    sno: serial++,
+                    code: s,
+                    replacement: rep.join(", "),
+                    qty: q,
+                    pcs: pcs,
+                    itemTotal: itemTotal
+                });
+            }
+
+            extractedOrders.push({
+                labelPageIndex,
+                items
+            });
+
+            i = firstInvoiceIndex + invoicePages.length;
+            orderNumber++;
+        }
+        else{
+            i++;
+        }
+    }
+
+    return extractedOrders;
+}
+
+/* =========================================================
+   MEESHO DATA EXTRACTION (1 PAGE = 1 ORDER)
+   Sample: Sub_Order_Labels_9eedc327-0679-4898-8ffc-6aa08fab3b92.pdf
+   ========================================================= */
+async function extractMeeshoSummaryData(pdf){
+    summary = [];
+    serial = 1;
+    orderNumber = 1;
+
+    for(let p=1; p<=pdf.numPages; p++){
+        const page = await pdf.getPage(p);
+        const content = await page.getTextContent();
+        const text = content.items
+            .map(item => item.str)
+            .join(" ")
+            .replace(/\s+/g," ")
+            .trim();
+
+        // Order Date: e.g. "03.12.2026"
+        let orderDateMatch = text.match(/Order\s*Date\s*(?:Invoice\s*Date)?\s*[:\-]?\s*([\d]{1,2}[\/\-.][\d]{1,2}[\/\-.][\d]{2,4})/i)
+            || text.match(/\b([\d]{1,2}\.[\d]{1,2}\.[\d]{4})\b/);
+        let orderDate = orderDateMatch ? orderDateMatch[1].trim() : "";
+
+        // Order ID / Sub Order No: e.g. "359782215428318656" or "359782215428318656_1"
+        let orderIdMatch = text.match(/Order\s*No\.?\s*([0-9]+(?:_[0-9]+)?)/i)
+            || text.match(/Purchase\s*Order\s*No\.?\s*(?:Invoice\s*No\.?)?\s*(?:Order\s*Date)?\s*(?:Invoice\s*Date)?\s*([0-9]{8,})/i);
+        let orderId = orderIdMatch ? orderIdMatch[1].trim() : "";
+
+        // SKU: e.g. "WHITW-LID-01" after "SKU"
+        let skuMatch = text.match(/\bSKU\b\s*([A-Za-z0-9_\-\/]+)/i);
+        let sku = skuMatch ? skuMatch[1].trim() : `MEESHO_PAGE_${p}`;
+
+        // Qty: e.g. "Qty 1" or "HSN ... 1 Rs."
+        let qtyMatch = text.match(/\bQty\b\s*(\d+)/i)
+            || text.match(/\b\d{6,8}\s+(\d+)\s+Rs\.?/i);
+        let qty = qtyMatch ? parseInt(qtyMatch[1]) : 1;
+        if(!qty || qty <= 0) qty = 1;
+
+        // Item Total: e.g. item row total "Rs. 108.03", fallback to overall "Total ... Rs.119.03"
+        let itemRowTotalMatch = text.match(/HSN\s+[\d\w]+\s+\d+\s+Rs\.?\s*[\d,.]+\s+Rs\.?\s*[\d,.]+\s+Rs\.?\s*[\d,.]+\s+Rs\.?\s*[\d,.]+\s+Rs\.?\s*([\d,]+\.\d{2})/i);
+        let overallTotalMatch = text.match(/\bTotal\b\s*(?:Rs\.?\s*[\d,.]+\s*){1,2}([\d,]+\.\d{2})/i);
+        let itemTotal = itemRowTotalMatch
+            ? itemRowTotalMatch[1].replace(/,/g, "")
+            : (overallTotalMatch ? overallTotalMatch[1].replace(/,/g, "") : 0);
+
+        let rep = meeshoSkuMap[sku] || [sku];
+        let pcs = calcPcsFromReplacement(rep, qty);
+
+        summary.push({
+            order: orderNumber++,
+            orderDate: orderDate,
+            orderId: orderId,
+            sno: serial++,
+            code: sku,
+            replacement: rep.join(", "),
+            qty: qty,
+            pcs: pcs,
+            itemTotal: itemTotal
+        });
+    }
+}
+
+/* =========================================================
+   FLIPKART DATA EXTRACTION (1 PAGE = 1 ORDER)
+   Sample: invoice_labels_1796273029385.pdf
+   ========================================================= */
+async function extractFlipkartSummaryData(pdf){
+    summary = [];
+    serial = 1;
+    orderNumber = 1;
+
+    for(let p=1; p<=pdf.numPages; p++){
+        const page = await pdf.getPage(p);
+        const content = await page.getTextContent();
+        const text = content.items
+            .map(item => item.str)
+            .join(" ")
+            .replace(/\s+/g," ")
+            .trim();
+
+        // Order Date: e.g. "Order Date: 03-12-2026, 08:17 AM" -> "03-12-2026"
+        let orderDateMatch = text.match(/Order\s*Date\s*[:\-]?\s*([\d]{1,2}[\/\-.][\d]{1,2}[\/\-.][\d]{2,4})/i);
+        let orderDate = orderDateMatch ? orderDateMatch[1].trim() : "";
+
+        // Order ID: e.g. "Order Id: OD439312134035169100"
+        let orderIdMatch = text.match(/Order\s*I[dD]\s*[:\-]?\s*(OD[A-Z0-9]+)/i)
+            || text.match(/\b(OD\d{10,})\b/i);
+        let orderId = orderIdMatch ? orderIdMatch[1].trim() : "";
+
+        // SKU: e.g. "BLACK NEW GLOVES (PACK OF 1)"
+        let skuMatch = text.match(/SKU\s*ID\s*Description\s*\d+\s+([A-Z0-9][A-Z0-9 \-\/\(\)]+?)\s*\|/i)
+            || text.match(/([A-Z0-9][A-Z0-9 \-\/\(\)]+?\(PACK OF \d+\))/i)
+            || text.match(/\bSKU(?:\s*ID)?\s*[:\-]?\s*([A-Za-z0-9_\-\/]+)/i);
+        let sku = skuMatch ? skuMatch[1].trim() : `FLIPKART_PAGE_${p}`;
+
+        // Qty: e.g. "TOTAL QTY: 1" or "QTY 1"
+        let qtyMatch = text.match(/TOTAL\s*QTY\s*[:\-]?\s*(\d+)/i)
+            || text.match(/\bQTY\b\s*[:\-]?\s*(\d+)/i);
+        let qty = qtyMatch ? parseInt(qtyMatch[1]) : 1;
+        if(!qty || qty <= 0) qty = 1;
+
+        // Item Total: e.g. "TOTAL PRICE: 115.00" or row total before "IMEI/SrNo"
+        let totalPriceMatch = text.match(/TOTAL\s*PRICE\s*[:\-]?\s*(?:Rs\.?|₹)?\s*([\d,]+\.\d{2})/i)
+            || text.match(/([\d,]+\.\d{2})\s*IMEI\/SrNo/i);
+        let itemTotal = totalPriceMatch ? totalPriceMatch[1].replace(/,/g, "") : 0;
+
+        let rep = flipkartSkuMap[sku] || [sku];
+        let pcs = calcPcsFromReplacement(rep, qty);
+
+        summary.push({
+            order: orderNumber++,
+            orderDate: orderDate,
+            orderId: orderId,
+            sno: serial++,
+            code: sku,
+            replacement: rep.join(", "),
+            qty: qty,
+            pcs: pcs,
+            itemTotal: itemTotal
+        });
+    }
+}
+
+/* =========================================================
+   AMAZON PROCESS PDF (PRINT LABELS)
+   ========================================================= */
 async function processPDF(){
 
     if(!pdfBuffer){
@@ -379,900 +705,303 @@ async function processPDF(){
     showLoader();
 
     try{
-
-        /* ---------------------------------------------
-           RESET
-        --------------------------------------------- */
-
-        summary = [];
-        serial = 1;
-        orderNumber = 1;
-
-
-        /* ---------------------------------------------
-           LOAD PDF
-        --------------------------------------------- */
-
-        const pdf = await pdfjsLib
-            .getDocument({data:pdfBuffer})
-            .promise;
+        const pdf = await pdfjsLib.getDocument({data:pdfBuffer}).promise;
+        const extractedOrders = await extractAmazonSummaryData(pdf);
 
         const newPdf = await PDFLib.PDFDocument.create();
+        const originalPdf = await PDFLib.PDFDocument.load(pdfBuffer);
 
-        const originalPdf =
-            await PDFLib.PDFDocument.load(pdfBuffer);
+        const normalFont = await newPdf.embedFont(PDFLib.StandardFonts.Helvetica);
+        const boldFont = await newPdf.embedFont(PDFLib.StandardFonts.HelveticaBold);
 
+        for(const ord of extractedOrders){
+            const [labelPage] = await newPdf.copyPages(originalPdf, [ord.labelPageIndex]);
+            newPdf.addPage(labelPage);
+            let pageNew = newPdf.getPages().pop();
 
-        /* ---------------------------------------------
-           FONTS
-        --------------------------------------------- */
+            for(let x = 0; x < ord.items.length; x++){
+                let y = 190 - (x * 14);
+                let t1 = ord.items[x].name + " ×" + ord.items[x].qty + "      ";
+                let t2 = "(" + ord.items[x].pcs + ")";
 
-        const normalFont =
-            await newPdf.embedFont(
-                PDFLib.StandardFonts.Helvetica
-            );
-
-        const boldFont =
-            await newPdf.embedFont(
-                PDFLib.StandardFonts.HelveticaBold
-            );
-
-
-        /* ---------------------------------------------
-           READ ALL PAGE TEXT ONCE
-        --------------------------------------------- */
-
-        let pageTexts = [];
-
-        for(let p=1; p<=pdf.numPages; p++){
-
-            const page = await pdf.getPage(p);
-
-            const content =
-                await page.getTextContent();
-
-            const text =
-                content.items
-                .map(item => item.str)
-                .join(" ")
-                .replace(/\s+/g," ")
-                .trim();
-
-            pageTexts.push(text);
+                pageNew.drawText(t1, { x:50, y:y, size:12, font:normalFont });
+                let width = normalFont.widthOfTextAtSize(t1, 12);
+                pageNew.drawText(t2, { x: 50 + width + 5, y:y, size:12, font: boldFont });
+            }
         }
 
-
-        /* ---------------------------------------------
-           HELPER:
-           GET "PAGE X OF Y"
-           
-           Examples:
-           Page 1 of 2
-           Page 2 of 2
-           Page 1 of 1
-        --------------------------------------------- */
-
-        function getInvoicePageInfo(text){
-
-            const match =
-                text.match(
-                    /Page\s*(\d+)\s*of\s*(\d+)/i
-                );
-
-            if(!match){
-                return null;
-            }
-
-            return {
-                current: parseInt(match[1]),
-                total: parseInt(match[2])
-            };
-        }
-
-
-        /* ---------------------------------------------
-           FIND ORDERS
-        --------------------------------------------- */
-
-        let i = 0;
-
-        while(i < pdf.numPages){
-
-            let currentText = pageTexts[i];
-
-            /*
-               Amazon label page normally does NOT contain
-               "Tax Invoice".
-
-               The next page should be an invoice.
-            */
-
-            if(
-                !currentText.includes("Tax Invoice") &&
-                i + 1 < pdf.numPages &&
-                pageTexts[i + 1].includes("Tax Invoice")
-            ){
-
-                /* -------------------------------------
-                   THIS IS LABEL PAGE
-                ------------------------------------- */
-
-                const labelPageIndex = i;
-
-                const firstInvoiceIndex = i + 1;
-
-                const firstInvoiceText =
-                    pageTexts[firstInvoiceIndex];
-
-
-                /* -------------------------------------
-                   READ PAGE X OF Y
-                ------------------------------------- */
-
-                const pageInfo =
-                    getInvoicePageInfo(
-                        firstInvoiceText
-                    );
-
-
-                let invoicePages = [];
-
-
-                /* -------------------------------------
-                   CASE 1:
-                   PAGE NUMBER FOUND
-
-                   Example:
-                   Page 1 of 2
-
-                   Then collect exactly:
-                   Page 1 of 2
-                   Page 2 of 2
-                ------------------------------------- */
-
-                if(pageInfo){
-
-                    const totalPages =
-                        pageInfo.total;
-
-                    /*
-                       Start from first invoice page
-                    */
-
-                    for(
-                        let x = 0;
-                        x < totalPages;
-                        x++
-                    ){
-
-                        const invoiceIndex =
-                            firstInvoiceIndex + x;
-
-                        if(
-                            invoiceIndex >= pdf.numPages
-                        ){
-                            break;
-                        }
-
-                        /*
-                           Make sure this page is actually
-                           an invoice page.
-                        */
-
-                        if(
-                            pageTexts[invoiceIndex]
-                            .includes("Tax Invoice")
-                        ){
-
-                            invoicePages.push(
-                                invoiceIndex
-                            );
-
-                        }
-                    }
-
-                }
-
-
-                /* -------------------------------------
-                   FALLBACK
-
-                   If PAGE X OF Y is not detected,
-                   at least process the first invoice page.
-                ------------------------------------- */
-
-                if(invoicePages.length === 0){
-
-                    invoicePages.push(
-                        firstInvoiceIndex
-                    );
-
-                }
-
-
-                /* -------------------------------------
-                   COMBINE TEXT FROM ALL INVOICE PAGES
-                ------------------------------------- */
-
-                let invText = "";
-
-                invoicePages.forEach(
-                    invoiceIndex => {
-
-                        invText +=
-                            " " +
-                            pageTexts[invoiceIndex];
-
-                    }
-                );
-
-                invText =
-                    invText
-                    .replace(/\s+/g," ")
-                    .trim();
-
-
-                /* -------------------------------------
-                   ORDER ID
-                ------------------------------------- */
-
-                let orderMatch =
-                    invText.match(
-                        /Order\s*(ID|Number)\s*[:\s]*([A-Z0-9\-]+)/i
-                    );
-
-                let orderId =
-                    orderMatch
-                    ? orderMatch[2]
-                    : "";
-
-
-                /* -------------------------------------
-                   ORDER DATE
-                ------------------------------------- */
-
-                let dateMatch =
-                    invText.match(
-                        /Order\s*Date\s*[:\s]*([\d]{1,2}\.[\d]{1,2}\.[\d]{4})/i
-                    );
-
-                let orderDate =
-                    dateMatch
-                    ? dateMatch[1]
-                    : "";
-
-
-                /* -------------------------------------
-                   ASIN EXTRACTION
-
-                   Example:
-                   ( Q2-HNH7-FUQ7 )
-                   ( NH-5VZC-DXW7 )
-                   ( PINK-CR-01 )
-                ------------------------------------- */
-
-                let asin = [
-    ...invText.matchAll(
-        / (B0[A-Z0-9]{8}) /gi
-    )
-];
-
-                /* -------------------------------------
-                   QUANTITY
-
-                   Example:
-                   ₹360.62 -₹18.03 3 ₹1,027.77
-                ------------------------------------- */
-
-                let qty = [
-                    ...invText.matchAll(
-                        /₹[\d,.]+\s+-?₹?[\d,.]+\s+(\d+)\s+₹/g
-                    )
-                ];
-
-
-                /*
-                   FALLBACK quantity pattern
-                */
-
-                if(qty.length < asin.length){
-
-                    qty = [
-                        ...invText.matchAll(
-                            /₹[\d,.]+\s+(\d+)\s+₹/g
-                        )
-                    ];
-
-                }
-
-
-                /* -------------------------------------
-                   PRICE
-                ------------------------------------- */
-
-                let priceMatch = [
-                    ...invText.matchAll(
-                        /₹\s*([\d,]+\.\d{2})/g
-                    )
-                ];
-
-
-                /* -------------------------------------
-                   ITEMS FOR LABEL
-                ------------------------------------- */
-
-                let items = [];
-
-
-                /* -------------------------------------
-                   PROCESS EACH ASIN
-                ------------------------------------- */
-
-                for(let k=0; k<asin.length; k++){
-
-                    let s = asin[k][1].trim();
-
-
-                    /* ---------------------------------
-                       QUANTITY
-                    --------------------------------- */
-
-                    let q =
-                        qty[k]
-                        ? parseInt(qty[k][1])
-                        : 1;
-
-
-                    /*
-                       If quantity is 0,
-                       treat it as 1
-                    */
-
-                    if(!q || q <= 0){
-                        q = 1;
-                    }
-
-
-                    /* ---------------------------------
-                       ASIN MAP
-                    --------------------------------- */
-
-                    let rep =
-                        asinMap[s] || [s];
-
-
-                    /* ---------------------------------
-                       PACK COUNT
-                    --------------------------------- */
-
-                    let pack = 0;
-
-                    rep.forEach(r => {
-
-                        let m =
-                            r.match(/(\d+)$/);
-
-                        pack +=
-                            m
-                            ? parseInt(m[1])
-                            : 1;
-
-                    });
-
-
-                    /* ---------------------------------
-                       TOTAL PCS
-                    --------------------------------- */
-
-                    let pcs =
-                        pack * q;
-
-
-                    /* ---------------------------------
-                       ITEM TOTAL
-
-                       Keep existing price logic
-                    --------------------------------- */
-
-                    let itemTotal =
-                        priceMatch[(k * 4) + 3]
-                        ? priceMatch[(k * 4) + 3][1]
-                            .replace(/,/g,"")
-                        : 0;
-
-
-                    /* ---------------------------------
-                       ADD TO LABEL ITEMS
-                    --------------------------------- */
-
-                    items.push({
-
-                        name:
-                            rep.join(", "),
-
-                        qty:
-                            q,
-
-                        pcs:
-                            pcs
-
-                    });
-
-
-                    /* ---------------------------------
-                       ADD TO SUMMARY
-                    --------------------------------- */
-
-                    summary.push({
-
-                        order:
-                            k === 0
-                            ? orderNumber
-                            : "",
-
-                        orderId:
-                            k === 0
-                            ? orderId
-                            : "",
-
-                        orderDate:
-                            k === 0
-                            ? orderDate
-                            : "",
-
-                        sno:
-                            serial++,
-
-                        asin:
-                            s,
-
-                        replacement:
-                            rep.join(", "),
-
-                        qty:
-                            q,
-
-                        pcs:
-                            pcs,
-
-                        itemTotal:
-                            itemTotal
-
-                    });
-
-                }
-
-
-                /* -------------------------------------
-                   COPY ONLY LABEL PAGE
-                ------------------------------------- */
-
-                const [labelPage] =
-                    await newPdf.copyPages(
-                        originalPdf,
-                        [labelPageIndex]
-                    );
-
-                newPdf.addPage(labelPage);
-
-
-                let pageNew =
-                    newPdf
-                    .getPages()
-                    .pop();
-
-
-                /* -------------------------------------
-                   WRITE ALL ITEMS ON LABEL
-                ------------------------------------- */
-
-                for(
-                    let x = 0;
-                    x < items.length;
-                    x++
-                ){
-
-                    /*
-                       Start position
-                    */
-
-                    let y =
-                        190 - (x * 14);
-
-
-                    let t1 =
-                        items[x].name +
-                        " ×" +
-                        items[x].qty +
-                        "      ";
-
-
-                    let t2 =
-                        "(" +
-                        items[x].pcs +
-                        ")";
-
-
-                    /* ---------------------------------
-                       ITEM NAME
-                    --------------------------------- */
-
-                    pageNew.drawText(
-                        t1,
-                        {
-                            x:50,
-                            y:y,
-                            size:12,
-                            font:normalFont
-                        }
-                    );
-
-
-                    /* ---------------------------------
-                       CALCULATE TEXT WIDTH
-                    --------------------------------- */
-
-                    let width =
-                        normalFont
-                        .widthOfTextAtSize(
-                            t1,
-                            12
-                        );
-
-
-                    /* ---------------------------------
-                       PCS
-                    --------------------------------- */
-
-                    pageNew.drawText(
-                        t2,
-                        {
-                            x:
-                                50 +
-                                width +
-                                5,
-
-                            y:y,
-
-                            size:12,
-
-                            font:
-                                boldFont
-                        }
-                    );
-
-                }
-
-
-                /* -------------------------------------
-                   MOVE TO NEXT ORDER
-
-                   Example:
-
-                   Page 1 Label
-                   Page 2 Invoice 1/2
-                   Page 3 Invoice 2/2
-                   Page 4 Next Label
-
-                   i becomes Page 4
-                ------------------------------------- */
-
-                i =
-                    firstInvoiceIndex +
-                    invoicePages.length;
-
-
-                orderNumber++;
-
-            }
-
-            else{
-
-                /*
-                   Not a label/invoice start.
-                   Move to next page.
-                */
-
-                i++;
-
-            }
-
-        }
-
-
-        /* ---------------------------------------------
-           SAVE NEW PDF
-        --------------------------------------------- */
-
-        const pdfBytes =
-            await newPdf.save();
-
-
-        /* ---------------------------------------------
-           OPEN PDF
-        --------------------------------------------- */
-
-        let win =
-            window.open(
-                URL.createObjectURL(
-                    new Blob(
-                        [pdfBytes],
-                        {
-                            type:
-                                "application/pdf"
-                        }
-                    )
-                )
-            );
-
-
-        /* ---------------------------------------------
-           PRINT
-        --------------------------------------------- */
-
-        setTimeout(() => {
-
-            if(win){
-                win.print();
-            }
-
-        },500);
-
-
-        /* ---------------------------------------------
-           HIDE LOADER AFTER PRINT WINDOW RETURNS
-        --------------------------------------------- */
-
-        window.onfocus = function(){
-
-            hideLoader();
-
-            window.onfocus = null;
-
-        };
-
+        const pdfBytes = await newPdf.save();
+        let win = window.open(URL.createObjectURL(new Blob([pdfBytes], { type: "application/pdf" })));
+
+        setTimeout(() => { if(win) win.print(); }, 500);
+        window.onfocus = function(){ hideLoader(); window.onfocus = null; };
     }
-
     catch(error){
-
-        console.error(
-            "Amazon Processing Error:",
-            error
-        );
-
+        console.error("Amazon Processing Error:", error);
         hideLoader();
+        alert("Amazon PDF processing error:\n\n" + error.message);
+    }
+}
 
-        alert(
-            "Amazon PDF processing error:\n\n" +
-            error.message
-        );
+/* =========================================================
+   FLIPKART PROCESS PDF
+   ========================================================= */
+async function processFlipkart(){
+    if(!pdfBuffer){alert("Upload PDF first");return}
 
+    showLoader()
+
+    const pdf=await pdfjsLib.getDocument({data:pdfBuffer}).promise
+    const newPdf=await PDFLib.PDFDocument.create()
+    const originalPdf=await PDFLib.PDFDocument.load(pdfBuffer)
+
+    for(let i=0;i<pdf.numPages;i++){
+        const [p]=await newPdf.copyPages(originalPdf,[i])
+        const {height}=p.getSize()
+        p.setCropBox(185,height-385,410-185,385-25)
+        newPdf.addPage(p)
     }
 
+    let win=window.open(URL.createObjectURL(new Blob([await newPdf.save()],{type:"application/pdf"})))
+    setTimeout(()=>{win.print()},500)
+    window.onfocus=function(){hideLoader();window.onfocus=null}
 }
 
-
-/* FLIPKART */
-async function processFlipkart(){
-if(!pdfBuffer){alert("Upload PDF first");return}
-
-showLoader()
-
-const pdf=await pdfjsLib.getDocument({data:pdfBuffer}).promise
-const newPdf=await PDFLib.PDFDocument.create()
-const originalPdf=await PDFLib.PDFDocument.load(pdfBuffer)
-
-for(let i=0;i<pdf.numPages;i++){
-const [p]=await newPdf.copyPages(originalPdf,[i])
-const {height}=p.getSize()
-p.setCropBox(185,height-385,410-185,385-25)
-newPdf.addPage(p)
-}
-
-let win=window.open(URL.createObjectURL(new Blob([await newPdf.save()],{type:"application/pdf"})))
-setTimeout(()=>{win.print()},500)
-window.onfocus=function(){hideLoader();window.onfocus=null}
-}
-
-/* MEESHO */
+/* =========================================================
+   MEESHO PROCESS PDF
+   ========================================================= */
 async function processMeesho(){
+    if(!pdfBuffer){
+        alert("Upload PDF first");
+        return;
+    }
 
-if(!pdfBuffer){
-alert("Upload PDF first");
-return;
+    showLoader();
+
+    const pdf=await pdfjsLib.getDocument({data:pdfBuffer}).promise;
+    const newPdf=await PDFLib.PDFDocument.create();
+    const originalPdf=await PDFLib.PDFDocument.load(pdfBuffer);
+
+    for(let i=0;i<pdf.numPages;i++){
+        const [p]=await newPdf.copyPages(originalPdf,[i]);
+        const {width,height}=p.getSize();
+        p.setCropBox(0, 489, width, height-489);
+        newPdf.addPage(p);
+    }
+
+    let win=window.open(URL.createObjectURL(new Blob([await newPdf.save()], {type:"application/pdf"})));
+    setTimeout(()=>{ win.print(); }, 500);
+    window.onfocus=function(){ hideLoader(); window.onfocus=null; }
 }
 
-showLoader();
+/* =========================================================
+   SHARED EXCEL BUILDER FOR AMAZON / MEESHO / FLIPKART
+   ========================================================= */
+function buildAndDownloadSummaryWorkbook(codeColumnHeader, filePrefix){
+    let data = [[
+        "Order No",
+        "Order Date",
+        "Order ID",
+        "S.No",
+        codeColumnHeader,
+        "Replacement",
+        "Qty",
+        "Total PCS",
+        "Item Total",
+        "Category",
+        "Total",
+        "10:00 am",
+        "12:00 pm",
+        "1:00 pm",
+        "1:30 pm"
+    ]];
 
-const pdf=await pdfjsLib.getDocument({data:pdfBuffer}).promise;
+    const categories = ["SQ","BALL","CR","RH","HEART","4COM","3COM","MAT","GLOVES","LID","POPIT","TEETHER"];
 
-const newPdf=await PDFLib.PDFDocument.create();
+    let categoryCount = {
+        SQ:0, BALL:0, CR:0, RH:0, HEART:0,
+        "4COM":0, "3COM":0, MAT:0, GLOVES:0, LID:0, POPIT:0, TEETHER:0
+    };
 
-const originalPdf=await PDFLib.PDFDocument.load(pdfBuffer);
+    summary.forEach(r=>{
+        data.push([
+            r.order,
+            r.orderDate,
+            r.orderId,
+            r.sno,
+            r.code,
+            r.replacement,
+            r.qty,
+            r.pcs,
+            r.itemTotal
+        ]);
+    });
 
-for(let i=0;i<pdf.numPages;i++){
+    for(let key in categoryCount){
+        categoryCount[key] = 0;
+    }
 
-const [p]=await newPdf.copyPages(originalPdf,[i]);
+    summary.forEach(r=>{
+        if(!r.replacement) return;
 
-const {width,height}=p.getSize();
+        let qty = Number(r.qty);
+        let reps = r.replacement.toUpperCase().split(",");
 
-/*
-Keep full width
-Remove only bottom 489 pt
-*/
+        reps.forEach(rep=>{
+            rep = rep.trim();
+            let match = rep.match(/-(\d+)\s*$/);
+            let totalPieces = match ? parseInt(match[1]) : 1;
 
-p.setCropBox(
-0,
-489,
-width,
-height-489
-);
+            let found = {};
 
-newPdf.addPage(p);
+            if(rep.includes("HAND") || rep.includes("ELI") || rep.includes("DOG")){
+                found["TEETHER"] = 1;
+            }
 
+            if(rep.includes("LID")){
+                found["LID"] = 1;
+            }
+
+            if(rep.includes("TEDDY") || rep.includes("TOY") || rep.includes("UNICORN") || rep.includes("MAP")){
+                found["POPIT"] = 1;
+            }
+
+            if(rep.includes("BALL") || rep.includes("FBALL") || rep.includes("BBALL")){
+                found["BALL"] = 1;
+            }
+
+            categories.forEach(cat=>{
+                if(cat === "BALL") return;
+
+                if(cat === "4COM" && rep.includes("4COM")){
+                    found["4COM"] = 1;
+                    return;
+                }
+                if(cat === "3COM" && rep.includes("3COM")){
+                    found["3COM"] = 1;
+                    return;
+                }
+
+                let m = rep.match(new RegExp(cat + "(\\d*)"));
+                if(m){
+                    let weight = m[1] ? parseInt(m[1]) : 1;
+                    found[cat] = weight;
+                }
+            });
+
+            let totalWeight = Object.values(found).reduce((a,b)=>a+b,0);
+
+            if(Object.keys(found).length === 1){
+                let cat = Object.keys(found)[0];
+                categoryCount[cat] += qty * totalPieces;
+            }
+            else if(totalWeight > 0){
+                for(let cat in found){
+                    let weight = found[cat];
+                    let value = (weight / totalWeight) * totalPieces * qty;
+                    categoryCount[cat] += value;
+                }
+            }
+        });
+    });
+
+    categories.forEach((cat,i)=>{
+        if(!data[i+1]) data[i+1] = [];
+        data[i+1][9] = cat;
+        data[i+1][11] = categoryCount[cat];
+    });
+
+    let ws = XLSX.utils.aoa_to_sheet(data);
+    let wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Summary");
+
+    XLSX.writeFile(wb, filePrefix + "_summary_" + today + ".xlsx");
 }
 
-let win=window.open(
-URL.createObjectURL(
-new Blob(
-[await newPdf.save()],
-{type:"application/pdf"}
-)
-)
-);
+/* =========================================================
+   UNIFIED SUMMARY EXCEL DOWNLOAD
+   ========================================================= */
+async function downloadSummary(){
+    if(!pdfBuffer){
+        alert("Upload PDF first");
+        return;
+    }
 
-setTimeout(()=>{
-win.print();
-},500);
-
-window.onfocus=function(){
-hideLoader();
-window.onfocus=null;
+    if(uploadedPlatform === "amazon"){
+        await downloadAmazonSummary();
+    }
+    else if(uploadedPlatform === "meesho"){
+        await downloadMeeshoSummary();
+    }
+    else if(uploadedPlatform === "flipkart"){
+        await downloadFlipkartSummary();
+    }
+    else {
+        alert("Unknown PDF format for Summary Excel.");
+    }
 }
 
+/* ---------------------------------------------------------
+   1. AMAZON SUMMARY EXCEL
+   --------------------------------------------------------- */
+async function downloadAmazonSummary(){
+    showLoader();
+    try{
+        if(!summary || summary.length === 0){
+            const pdf = await pdfjsLib.getDocument({data:pdfBuffer}).promise;
+            await extractAmazonSummaryData(pdf);
+        }
+        buildAndDownloadSummaryWorkbook("ASIN", "Amazon");
+    }
+    catch(error){
+        console.error("Amazon Summary Excel Error:", error);
+        alert("Amazon Summary Excel banane me error aaya:\n\n" + error.message);
+    }
+    finally{
+        hideLoader();
+    }
 }
 
-/* EXCEL */
-function downloadSummary(){
-
-let data = [["Order No","Order Date","Order ID","S.No","ASIN","Replacement","Qty","Total PCS","Item Total","Category","Total","10:00 am","12:00 pm","1:00 pm","1:30 pm"]]
-
-// 🔥 CATEGORY LIST
-const categories = ["SQ","BALL","CR","RH","HEART","4COM","3COM","MAT","GLOVES","LID","POPIT","TEETHER"]
-
-// 🔥 COUNT OBJECT
-let categoryCount = {
-SQ:0, BALL:0, CR:0, RH:0, HEART:0,
-"4COM":0, "3COM":0, MAT:0, GLOVES:0, LID:0, POPIT:0, TEETHER:0
+/* ---------------------------------------------------------
+   2. MEESHO SUMMARY EXCEL
+   --------------------------------------------------------- */
+async function downloadMeeshoSummary(){
+    showLoader();
+    try{
+        if(!summary || summary.length === 0){
+            const pdf = await pdfjsLib.getDocument({data:pdfBuffer}).promise;
+            await extractMeeshoSummaryData(pdf);
+        }
+        buildAndDownloadSummaryWorkbook("SKU", "Meesho");
+    }
+    catch(error){
+        console.error("Meesho Summary Excel Error:", error);
+        alert("Meesho Summary Excel banane me error aaya:\n\n" + error.message);
+    }
+    finally{
+        hideLoader();
+    }
 }
 
-// 🔥 NORMAL DATA
-summary.forEach(r=>{
-data.push([
-r.order,
-r.orderDate,
-r.orderId,
-r.sno,
-r.asin,
-r.replacement,
-r.qty,
-r.pcs,
-r.itemTotal
-])
-})
-
-// 🔥 RESET
-for(let key in categoryCount){
-categoryCount[key] = 0
-}
-
-// 🔥 MAIN LOGIC (FIXED)
-summary.forEach(r=>{
-
-if(!r.replacement) return
-
-let qty = Number(r.qty)
-
-// 👉 SPLIT multiple replacements
-let reps = r.replacement.toUpperCase().split(",")
-
-reps.forEach(rep=>{
-
-rep = rep.trim()
-
-// 👉 last number
-let match = rep.match(/-(\d+)\s*$/)
-let totalPieces = match ? parseInt(match[1]) : 1
-
-// 👉 detect categories with weight
-let found = {}
-
-// TEETHER special
-if(
-    rep.includes("HAND") ||
-    rep.includes("ELI") ||
-    rep.includes("DOG")
-){
-    found["TEETHER"] = 1
-}
-
-// LID special
-if(rep.includes("LID")){
-    found["LID"] = 1
-}
-
-// POPIT special
-if(
-    rep.includes("TEDDY") ||
-    rep.includes("TOY") ||
-    rep.includes("UNICORN") ||
-    rep.includes("MAP")
-){
-    found["POPIT"] = 1
-}
-// BALL special
-if(rep.includes("BALL") || rep.includes("FBALL") || rep.includes("BBALL")){
-found["BALL"] = 1
-}
-
-// other categories
-categories.forEach(cat=>{
-
-if(cat === "BALL") return
-
-if(cat === "4COM" && rep.includes("4COM")){
-found["4COM"] = 1
-return
-}
-if(cat === "3COM" && rep.includes("3COM")){
-found["3COM"] = 1
-return
-}
-
-let m = rep.match(new RegExp(cat + "(\\d*)"))
-
-if(m){
-let weight = m[1] ? parseInt(m[1]) : 1
-found[cat] = weight
-}
-
-})
-
-// 👉 APPLY LOGIC
-let totalWeight = Object.values(found).reduce((a,b)=>a+b,0)
-
-// ✅ single category
-if(Object.keys(found).length === 1){
-let cat = Object.keys(found)[0]
-categoryCount[cat] += qty * totalPieces
-}
-
-// ✅ multiple category (EXACT no rounding)
-else if(totalWeight > 0){
-for(let cat in found){
-let weight = found[cat]
-let value = (weight / totalWeight) * totalPieces * qty
-categoryCount[cat] += value   // ❌ no Math.round
-}
-}
-
-})
-
-})
-
-// 🔥 ADD CATEGORY TO SHEET
-categories.forEach((cat,i)=>{
-if(!data[i+1]) data[i+1] = []
-data[i+1][9] = cat
-data[i+1][11] = categoryCount[cat]
-})
-
-// 🔥 EXPORT
-let ws = XLSX.utils.aoa_to_sheet(data)
-let wb = XLSX.utils.book_new()
-XLSX.utils.book_append_sheet(wb, ws, "Summary")
-
-XLSX.writeFile(wb, "Amazon_summary_"+today+".xlsx")
+/* ---------------------------------------------------------
+   3. FLIPKART SUMMARY EXCEL
+   --------------------------------------------------------- */
+async function downloadFlipkartSummary(){
+    showLoader();
+    try{
+        if(!summary || summary.length === 0){
+            const pdf = await pdfjsLib.getDocument({data:pdfBuffer}).promise;
+            await extractFlipkartSummaryData(pdf);
+        }
+        buildAndDownloadSummaryWorkbook("SKU", "Flipkart");
+    }
+    catch(error){
+        console.error("Flipkart Summary Excel Error:", error);
+        alert("Flipkart Summary Excel banane me error aaya:\n\n" + error.message);
+    }
+    finally{
+        hideLoader();
+    }
 }
 
 </script>
