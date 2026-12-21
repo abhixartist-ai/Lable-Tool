@@ -884,6 +884,7 @@ async function processFlipkart(){
 /* =========================================================
    MEESHO PROCESS PDF
    ========================================================= */
+
 async function processMeesho(){
     if(!pdfBuffer){
         alert("Upload PDF first");
@@ -892,21 +893,130 @@ async function processMeesho(){
 
     showLoader();
 
-    const pdf=await pdfjsLib.getDocument({data:pdfBuffer}).promise;
-    const newPdf=await PDFLib.PDFDocument.create();
-    const originalPdf=await PDFLib.PDFDocument.load(pdfBuffer);
+    try {
+        const pdf = await pdfjsLib.getDocument({
+            data: pdfBuffer
+        }).promise;
 
-    for(let i=0;i<pdf.numPages;i++){
-        const [p]=await newPdf.copyPages(originalPdf,[i]);
-        const {width,height}=p.getSize();
-        p.setCropBox(0, 489, width, height-489);
-        newPdf.addPage(p);
+        const newPdf = await PDFLib.PDFDocument.create();
+        const originalPdf = await PDFLib.PDFDocument.load(pdfBuffer);
+
+        for(let i = 0; i < pdf.numPages; i++){
+
+            // Read current page
+            const page = await pdf.getPage(i + 1);
+            const textContent = await page.getTextContent();
+
+            const viewport = page.getViewport({scale: 1});
+
+            // Extract text with positions
+            let lines = [];
+
+            for(const item of textContent.items){
+
+                if(!item.str || !item.str.trim()) continue;
+
+                const tx = pdfjsLib.Util.transform(
+                    viewport.transform,
+                    item.transform
+                );
+
+                const x = tx[4];
+                const baselineY = tx[5];
+                const fontHeight = Math.hypot(tx[2], tx[3]) || item.height || 10;
+
+                // Group text items on the same line
+                let line = lines.find(
+                    l => Math.abs(l.y - baselineY) < 4
+                );
+
+                if(!line){
+                    line = {
+                        y: baselineY,
+                        top: baselineY - fontHeight,
+                        items: []
+                    };
+                    lines.push(line);
+                }
+
+                line.top = Math.min(
+                    line.top,
+                    baselineY - fontHeight
+                );
+
+                line.items.push({
+                    x: x,
+                    text: item.str
+                });
+            }
+
+            // Find TAX INVOICE
+            let taxLine = null;
+
+            for(const line of lines){
+
+                line.items.sort((a,b) => a.x - b.x);
+
+                const lineText = line.items
+                    .map(item => item.text)
+                    .join(" ")
+                    .replace(/\s+/g, " ");
+
+                if(/TAX\s*INVOICE/i.test(lineText)){
+                    taxLine = line;
+                    break;
+                }
+            }
+
+            // Copy original page
+            const [p] = await newPdf.copyPages(originalPdf,[i]);
+
+            const {width,height} = p.getSize();
+
+            if(taxLine){
+
+                // Keep everything above TAX INVOICE
+                const cutY = Math.max(0, taxLine.top - 5);
+
+                const cropHeight = Math.min(cutY, height);
+
+                p.setCropBox(
+                    0,
+                    height - cropHeight,
+                    width,
+                    cropHeight
+                );
+
+            } else {
+                console.warn(
+                    `TAX INVOICE not found on page ${i + 1}`
+                );
+            }
+
+            newPdf.addPage(p);
+        }
+
+        const blob = new Blob(
+            [await newPdf.save()],
+            {type:"application/pdf"}
+        );
+
+        const win = window.open(URL.createObjectURL(blob));
+
+        if(win){
+            setTimeout(() => {
+                win.print();
+            }, 500);
+        }
+
+    } catch(error) {
+        console.error(error);
+        alert("PDF processing failed!");
     }
 
-    let win=window.open(URL.createObjectURL(new Blob([await newPdf.save()], {type:"application/pdf"})));
-    setTimeout(()=>{ win.print(); }, 500);
-    window.onfocus=function(){ hideLoader(); window.onfocus=null; }
+    hideLoader();
 }
+
 
 /* =========================================================
    SHARED EXCEL BUILDER FOR AMAZON / MEESHO / FLIPKART
